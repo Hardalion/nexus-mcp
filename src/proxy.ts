@@ -1,0 +1,264 @@
+import type { ChildProcessWithoutNullStreams } from 'node:child_process'
+import type { Readable, Writable } from 'node:stream'
+import { loadOrCreateBridgeToken, observeDesktop, requestApproval, type ApprovalBridgeOptions, type HoldDecision } from './approval-bridge.js'
+import { AuditLog, type AuditDecision, type SignedMcpReceipt } from './audit.js'
+import { encodeMessage, MessageFramer, type FrameKind } from './framing.js'
+import { holdTtlMs, HOLD_EXPIRED_CODE, POLICY_DENIED_CODE, requestKey, type PendingHold } from './hold.js'
+import { evaluateToolCall, type NexusMode, type NexusPolicy } from './policy.js'
+import { spawnUpstream } from './spawn-upstream.js'
+
+export type StdioProxyOptions = {
+  command: string
+  args: string[]
+  mode: NexusMode
+  policy: NexusPolicy
+  audit: AuditLog
+  ttyApprove?: boolean
+  holdTtlMs?: number
+  stdin?: Readable
+  stdout?: Writable
+  stderr?: Writable
+  env?: NodeJS.ProcessEnv
+  approval?: ApprovalBridgeOptions
+  requestApprovalImpl?: typeof requestApproval
+}
+
+export type StdioProxyHandle = {
+  child: ChildProcessWithoutNullStreams
+  close: () => void
+}
+
+export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
+  const stdin = opts.stdin ?? process.stdin
+  const stdout = opts.stdout ?? process.stdout
+  const stderr = opts.stderr ?? process.stderr
+  const child = spawnUpstream(opts.command, opts.args, opts.env)
+  const clientFramer = new MessageFramer()
+  const upstreamFramer = new MessageFramer()
+  const pendingHolds = new Map<string, PendingHold>()
+  let clientKind: FrameKind = 'ndjson'
+  let closed = false
+  const ttlMs = holdTtlMs(opts.holdTtlMs)
+  loadOrCreateBridgeToken(opts.approval?.tokenPath)
+
+  child.stderr.on('data', (buf: Buffer) => {
+    stderr.write(buf)
+  })
+
+  child.stdout.on('data', (chunk: Buffer) => {
+    const frames = upstreamFramer.push(chunk)
+    if (frames.length === 0) return
+    for (const frame of frames) stdout.write(frame.raw)
+  })
+
+  const onClientChunk = (chunk: Buffer | string) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+    const frames = clientFramer.push(buf)
+    for (const frame of frames) {
+      clientKind = frame.kind
+      void handleClientFrame(frame.raw, frame.json, frame.kind)
+    }
+  }
+
+  const invalidateAll = (reason: string) => {
+    for (const hold of pendingHolds.values()) {
+      clearTimeout(hold.timer)
+      hold.abort.abort()
+      stderr.write(`[hardalion/nexus-mcp] ${reason} hold=${hold.holdId}\n`)
+    }
+    pendingHolds.clear()
+  }
+
+  stdin.on('data', onClientChunk)
+  stdin.on('end', () => invalidateAll('stdin disconnected'))
+  stdin.on('close', () => invalidateAll('stdin disconnected'))
+
+  child.on('exit', (code) => {
+    if (!closed) process.exitCode = code ?? 1
+  })
+
+  function cancelHold(requestId: unknown, reason: string, reply: boolean, kind: FrameKind): void {
+    const key = requestKey(requestId)
+    if (!key) return
+    const hold = pendingHolds.get(key)
+    if (!hold) return
+    clearTimeout(hold.timer)
+    pendingHolds.delete(key)
+    hold.abort.abort()
+    stderr.write(`[hardalion/nexus-mcp] ${reason} request=${key} hold=${hold.holdId}\n`)
+    if (reply) {
+      writeHoldError(stdout, hold.requestId, kind, HOLD_EXPIRED_CODE, 'Expired / Client cancelled', {
+        holdId: hold.holdId,
+        reason,
+      })
+    }
+  }
+
+  async function handleClientFrame(
+    raw: Buffer,
+    json: Record<string, unknown> | null,
+    kind: FrameKind,
+  ): Promise<void> {
+    if (json?.method === 'notifications/cancelled') {
+      const params = isRecord(json.params) ? json.params : {}
+      cancelHold(params.requestId, typeof params.reason === 'string' ? params.reason : 'client cancelled', false, kind)
+      return
+    }
+    if (!json || json.method !== 'tools/call') {
+      child.stdin.write(raw)
+      return
+    }
+    const started = process.hrtime.bigint()
+    const params = isRecord(json.params) ? json.params : {}
+    const toolName = typeof params.name === 'string' ? params.name : ''
+    const args = isRecord(params.arguments) ? params.arguments : {}
+    const evaluation = evaluateToolCall(toolName, args, opts.policy)
+    const timestamp = new Date().toISOString()
+    const payloadBase = {
+      toolName,
+      arguments: args,
+      ruleId: evaluation.ruleId,
+      riskLevel: evaluation.riskLevel,
+      mode: opts.mode,
+      reason: evaluation.reason,
+      timestamp,
+    }
+
+    if (evaluation.action === 'ALLOW') {
+      const receipt = opts.audit.append('ALLOWED', payloadBase)
+      void observeDesktop({ ...payloadBase, decision: 'ALLOWED', receiptId: receipt.receiptId }, opts.approval)
+      child.stdin.write(raw)
+      writeOverhead(stderr, started)
+      return
+    }
+
+    if (opts.mode === 'shadow') {
+      const receipt = opts.audit.append('WOULD_HOLD', payloadBase)
+      stderr.write(`[hardalion/nexus-mcp] WOULD_HOLD ${toolName} rule=${evaluation.ruleId} receipt=${receipt.receiptId}\n`)
+      void observeDesktop({ ...payloadBase, decision: 'WOULD_HOLD', receiptId: receipt.receiptId }, opts.approval)
+      child.stdin.write(raw)
+      return
+    }
+
+    const key = requestKey(json.id)
+    if (!key) {
+      child.stdin.write(raw)
+      return
+    }
+    const abort = new AbortController()
+    const expiresAt = Date.now() + ttlMs
+    const holdId = `hold_${key}_${expiresAt}`
+    const timer = setTimeout(() => {
+      cancelHold(json.id, 'ttl expired', true, kind)
+    }, ttlMs)
+    pendingHolds.set(key, { requestId: json.id as string | number, holdId, abort, expiresAt, timer })
+    stderr.write(`[hardalion/nexus-mcp] HOLD ${toolName} ttl=${Math.ceil(ttlMs / 1000)}s rule=${evaluation.ruleId}\n`)
+
+    const approve = opts.requestApprovalImpl ?? requestApproval
+    let decision: HoldDecision
+    try {
+      decision = await approve(
+        {
+          holdId,
+          toolName,
+          arguments: args,
+          ruleId: evaluation.ruleId,
+          riskLevel: evaluation.riskLevel,
+          timestamp,
+        },
+        { ...opts.approval, ttyApprove: opts.ttyApprove, stderr, signal: abort.signal, expiresAt, ttlMs },
+      )
+    } catch (err) {
+      if (abort.signal.aborted || !pendingHolds.has(key)) return
+      pendingHolds.delete(key)
+      clearTimeout(timer)
+      const receipt = opts.audit.append('REJECTED', {
+        ...payloadBase,
+        reason: err instanceof Error ? err.message : 'approval_failed',
+      })
+      writeDenied(stdout, json.id, kind, evaluation.ruleId, receipt)
+      return
+    }
+
+    if (abort.signal.aborted || !pendingHolds.has(key)) {
+      stderr.write(`[hardalion/nexus-mcp] ignored late decision for cancelled hold ${holdId}\n`)
+      return
+    }
+    pendingHolds.delete(key)
+    clearTimeout(timer)
+
+    if (decision.decision === 'expired') {
+      const receipt = opts.audit.append('REJECTED', { ...payloadBase, reason: decision.reason ?? 'Expired / Client cancelled' })
+      writeHoldError(stdout, json.id, kind, HOLD_EXPIRED_CODE, 'Expired / Client cancelled', {
+        ruleId: evaluation.ruleId,
+        receiptId: receipt.receiptId,
+      })
+      return
+    }
+
+    if (decision.decision === 'reject') {
+      const receipt = opts.audit.append('REJECTED', payloadBase)
+      writeDenied(stdout, json.id, kind, evaluation.ruleId, receipt)
+      return
+    }
+
+    const nextArgs = decision.arguments ?? args
+    const receipt = opts.audit.append('APPROVED', { ...payloadBase, arguments: nextArgs })
+    void observeDesktop({ ...payloadBase, arguments: nextArgs, decision: 'APPROVED', receiptId: receipt.receiptId }, opts.approval)
+    if (decision.arguments) {
+      const rewritten = {
+        ...json,
+        params: { ...params, name: toolName, arguments: nextArgs },
+      }
+      child.stdin.write(encodeMessage(rewritten, kind))
+      return
+    }
+    child.stdin.write(raw)
+  }
+
+  return {
+    child,
+    close: () => {
+      closed = true
+      invalidateAll('proxy closed')
+      stdin.off('data', onClientChunk)
+      child.kill()
+    },
+  }
+}
+
+function writeDenied(
+  stdout: Writable,
+  id: unknown,
+  kind: FrameKind,
+  ruleId: string,
+  receipt: SignedMcpReceipt,
+): void {
+  writeHoldError(stdout, id, kind, POLICY_DENIED_CODE, '403 Policy Denied by Hardalion Nexus', {
+    ruleId,
+    receiptId: receipt.receiptId,
+  })
+}
+
+function writeHoldError(
+  stdout: Writable,
+  id: unknown,
+  kind: FrameKind,
+  code: number,
+  message: string,
+  data: Record<string, unknown>,
+): void {
+  stdout.write(encodeMessage({ jsonrpc: '2.0', id: id ?? null, error: { code, message, data } }, kind))
+}
+
+function writeOverhead(stderr: Writable, started: bigint): void {
+  if (process.env.NEXUS_MCP_TRACE !== '1') return
+  const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6
+  stderr.write(`[hardalion/nexus-mcp] intercept ${elapsedMs.toFixed(3)}ms\n`)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+export type { AuditDecision }

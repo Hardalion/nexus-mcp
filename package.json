@@ -1,0 +1,46 @@
+{
+  "name": "@hardalion/nexus-mcp",
+  "version": "0.1.0",
+  "private": false,
+  "type": "module",
+  "description": "Hardalion Nexus MCP wrapper (@hardalion/nexus-mcp): wrap any stdio MCP server with Shadow Mode, Live Mode holds, signed receipts, and a Hardalion Nexus Desktop bridge.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hardalion/nexus-mcp.git"
+  },
+  "homepage": "https://github.com/Hardalion/nexus-mcp",
+  "bugs": {
+    "url": "https://github.com/Hardalion/nexus-mcp/issues"
+  },
+  "bin": {
+    "nexus-mcp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist", "LICENSE", "README.md"],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && vitest run",
+    "lint": "node scripts/lint.mjs",
+    "prepublishOnly": "pnpm build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.11"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
