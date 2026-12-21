@@ -8,6 +8,15 @@ export type PendingHold = {
   abort: AbortController
   expiresAt: number
   timer: NodeJS.Timeout
+  payload: {
+    toolName: string
+    arguments: Record<string, unknown>
+    ruleId: string
+    riskLevel: string
+    mode: 'shadow' | 'live'
+    reason: string
+    timestamp: string
+  }
 }
 
 export function holdTtlMs(override?: number): number {
@@ -18,6 +27,7 @@ export function holdTtlMs(override?: number): number {
 }
 
 export function requestKey(id: unknown): string | null {
-  if (typeof id === 'string' || typeof id === 'number') return String(id)
+  if (typeof id === 'number' && Number.isFinite(id)) return String(id)
+  if (typeof id === 'string' && id.length > 0) return id
   return null
 }

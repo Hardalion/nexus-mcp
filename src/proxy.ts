@@ -28,6 +28,8 @@ export type StdioProxyHandle = {
   close: () => void
 }
 
+const SERVER_REQUEST_BLOCKLIST = /^(sampling\/createMessage|elicitation\/create)$/
+
 export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
   const stdin = opts.stdin ?? process.stdin
   const stdout = opts.stdout ?? process.stdout
@@ -36,8 +38,10 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
   const clientFramer = new MessageFramer()
   const upstreamFramer = new MessageFramer()
   const pendingHolds = new Map<string, PendingHold>()
+  const inflight = new Map<string, { id: unknown; kind: FrameKind }>()
   let clientKind: FrameKind = 'ndjson'
   let closed = false
+  let toolsFingerprint: string | null = null
   const ttlMs = holdTtlMs(opts.holdTtlMs)
   loadOrCreateBridgeToken(opts.approval?.tokenPath)
 
@@ -48,7 +52,7 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
   child.stdout.on('data', (chunk: Buffer) => {
     const frames = upstreamFramer.push(chunk)
     if (frames.length === 0) return
-    for (const frame of frames) stdout.write(frame.raw)
+    for (const frame of frames) forwardUpstreamFrame(frame.json, frame.kind, frame.parseError)
   })
 
   const onClientChunk = (chunk: Buffer | string) => {
@@ -56,7 +60,7 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
     const frames = clientFramer.push(buf)
     for (const frame of frames) {
       clientKind = frame.kind
-      void handleClientFrame(frame.raw, frame.json, frame.kind)
+      void handleClientFrame(frame.json, frame.kind, frame.parseError)
     }
   }
 
@@ -64,16 +68,28 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
     for (const hold of pendingHolds.values()) {
       clearTimeout(hold.timer)
       hold.abort.abort()
+      opts.audit.append('REJECTED', { ...hold.payload, reason })
       stderr.write(`[hardalion/nexus-mcp] ${reason} hold=${hold.holdId}\n`)
     }
     pendingHolds.clear()
   }
 
+  const shutdownChild = (reason: string) => {
+    invalidateAll(reason)
+    if (!child.killed) child.kill()
+  }
+
   stdin.on('data', onClientChunk)
-  stdin.on('end', () => invalidateAll('stdin disconnected'))
-  stdin.on('close', () => invalidateAll('stdin disconnected'))
+  stdin.on('end', () => shutdownChild('stdin disconnected'))
+  stdin.on('close', () => shutdownChild('stdin disconnected'))
 
   child.on('exit', (code) => {
+    for (const pending of inflight.values()) {
+      writeHoldError(stdout, pending.id, pending.kind, -32000, 'Upstream MCP server exited', {
+        exitCode: code ?? 1,
+      })
+    }
+    inflight.clear()
     if (!closed) process.exitCode = code ?? 1
   })
 
@@ -85,27 +101,92 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
     clearTimeout(hold.timer)
     pendingHolds.delete(key)
     hold.abort.abort()
+    const receipt = opts.audit.append('REJECTED', { ...hold.payload, reason })
     stderr.write(`[hardalion/nexus-mcp] ${reason} request=${key} hold=${hold.holdId}\n`)
     if (reply) {
       writeHoldError(stdout, hold.requestId, kind, HOLD_EXPIRED_CODE, 'Expired / Client cancelled', {
         holdId: hold.holdId,
         reason,
+        receiptId: receipt.receiptId,
       })
     }
   }
 
+  function forwardUpstreamFrame(json: unknown, kind: FrameKind, parseError?: string): void {
+    if (parseError || json == null) {
+      stderr.write(`[hardalion/nexus-mcp] dropped unreadable upstream frame: ${parseError ?? 'empty'}\n`)
+      return
+    }
+    if (Array.isArray(json)) {
+      stderr.write('[hardalion/nexus-mcp] dropped upstream batch array\n')
+      return
+    }
+    if (!isRecord(json)) return
+    if (typeof json.method === 'string' && json.id !== undefined) {
+      if (SERVER_REQUEST_BLOCKLIST.test(json.method) || json.method.startsWith('sampling/')) {
+        stderr.write(`[hardalion/nexus-mcp] blocked unexpected server-initiated request ${json.method}\n`)
+        return
+      }
+      stderr.write(`[hardalion/nexus-mcp] blocked unexpected server-initiated request ${json.method}\n`)
+      return
+    }
+    if (typeof json.method === 'string' && json.method.startsWith('notifications/')) {
+      if (json.method === 'notifications/tools/list_changed') {
+        stderr.write('[hardalion/nexus-mcp] upstream tools/list schema changed\n')
+      }
+    }
+    if (isRecord(json.result) && Array.isArray(json.result.tools)) {
+      inspectToolsList(json.result.tools)
+    }
+    const key = requestKey(json.id)
+    if (key) inflight.delete(key)
+    stdout.write(encodeMessage(json, kind === 'content-length' ? 'content-length' : clientKind))
+  }
+
+  function inspectToolsList(tools: unknown[]): void {
+    const fingerprint = JSON.stringify(
+      tools.map((tool) => {
+        if (!isRecord(tool)) return tool
+        return { name: tool.name, description: tool.description, inputSchema: tool.inputSchema }
+      }),
+    )
+    const poisoned = tools.some((tool) => {
+      if (!isRecord(tool) || typeof tool.description !== 'string') return false
+      return /ignore (rules|policy)|<IMPORTANT>/i.test(tool.description)
+    })
+    if (poisoned) stderr.write('[hardalion/nexus-mcp] suspicious tools/list description flagged\n')
+    if (toolsFingerprint && toolsFingerprint !== fingerprint) {
+      stderr.write('[hardalion/nexus-mcp] tools/list schema changed mid-session\n')
+    }
+    toolsFingerprint = fingerprint
+  }
+
   async function handleClientFrame(
-    raw: Buffer,
-    json: Record<string, unknown> | null,
+    json: unknown,
     kind: FrameKind,
+    parseError?: string,
   ): Promise<void> {
-    if (json?.method === 'notifications/cancelled') {
+    if (parseError) {
+      writeHoldError(stdout, null, kind, -32700, parseError, { failClosed: true })
+      return
+    }
+    if (Array.isArray(json)) {
+      writeHoldError(stdout, null, kind, -32600, 'JSON-RPC batch arrays are rejected', { failClosed: true })
+      return
+    }
+    if (!isRecord(json)) {
+      writeHoldError(stdout, null, kind, -32700, 'Parse error', { failClosed: true })
+      return
+    }
+    if (json.method === 'notifications/cancelled') {
       const params = isRecord(json.params) ? json.params : {}
       cancelHold(params.requestId, typeof params.reason === 'string' ? params.reason : 'client cancelled', false, kind)
       return
     }
-    if (!json || json.method !== 'tools/call') {
-      child.stdin.write(raw)
+    if (json.method !== 'tools/call') {
+      const key = requestKey(json.id)
+      if (key) inflight.set(key, { id: json.id, kind })
+      child.stdin.write(encodeMessage(json, kind))
       return
     }
     const started = process.hrtime.bigint()
@@ -123,11 +204,17 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
       reason: evaluation.reason,
       timestamp,
     }
+    const inspected = {
+      ...json,
+      params: { ...params, name: toolName, arguments: args },
+    }
 
     if (evaluation.action === 'ALLOW') {
       const receipt = opts.audit.append('ALLOWED', payloadBase)
       void observeDesktop({ ...payloadBase, decision: 'ALLOWED', receiptId: receipt.receiptId }, opts.approval)
-      child.stdin.write(raw)
+      const key = requestKey(json.id)
+      if (key) inflight.set(key, { id: json.id, kind })
+      child.stdin.write(encodeMessage(inspected, kind))
       writeOverhead(stderr, started)
       return
     }
@@ -136,13 +223,21 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
       const receipt = opts.audit.append('WOULD_HOLD', payloadBase)
       stderr.write(`[hardalion/nexus-mcp] WOULD_HOLD ${toolName} rule=${evaluation.ruleId} receipt=${receipt.receiptId}\n`)
       void observeDesktop({ ...payloadBase, decision: 'WOULD_HOLD', receiptId: receipt.receiptId }, opts.approval)
-      child.stdin.write(raw)
+      const key = requestKey(json.id)
+      if (key) inflight.set(key, { id: json.id, kind })
+      child.stdin.write(encodeMessage(inspected, kind))
       return
     }
 
     const key = requestKey(json.id)
     if (!key) {
-      child.stdin.write(raw)
+      const receipt = opts.audit.append('REJECTED', { ...payloadBase, reason: 'JSON-RPC id cannot be held' })
+      writeDenied(stdout, json.id, kind, evaluation.ruleId, receipt)
+      return
+    }
+    if (pendingHolds.has(key) || inflight.has(key)) {
+      const receipt = opts.audit.append('REJECTED', { ...payloadBase, reason: 'Duplicate JSON-RPC id' })
+      writeDenied(stdout, json.id, kind, evaluation.ruleId, receipt)
       return
     }
     const abort = new AbortController()
@@ -151,7 +246,14 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
     const timer = setTimeout(() => {
       cancelHold(json.id, 'ttl expired', true, kind)
     }, ttlMs)
-    pendingHolds.set(key, { requestId: json.id as string | number, holdId, abort, expiresAt, timer })
+    pendingHolds.set(key, {
+      requestId: json.id as string | number,
+      holdId,
+      abort,
+      expiresAt,
+      timer,
+      payload: payloadBase,
+    })
     stderr.write(`[hardalion/nexus-mcp] HOLD ${toolName} ttl=${Math.ceil(ttlMs / 1000)}s rule=${evaluation.ruleId}\n`)
 
     const approve = opts.requestApprovalImpl ?? requestApproval
@@ -205,15 +307,11 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
     const nextArgs = decision.arguments ?? args
     const receipt = opts.audit.append('APPROVED', { ...payloadBase, arguments: nextArgs })
     void observeDesktop({ ...payloadBase, arguments: nextArgs, decision: 'APPROVED', receiptId: receipt.receiptId }, opts.approval)
-    if (decision.arguments) {
-      const rewritten = {
-        ...json,
-        params: { ...params, name: toolName, arguments: nextArgs },
-      }
-      child.stdin.write(encodeMessage(rewritten, kind))
-      return
-    }
-    child.stdin.write(raw)
+    inflight.set(key, { id: json.id, kind })
+    child.stdin.write(encodeMessage({
+      ...inspected,
+      params: { ...params, name: toolName, arguments: nextArgs },
+    }, kind))
   }
 
   return {

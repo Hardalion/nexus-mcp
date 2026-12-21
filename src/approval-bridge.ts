@@ -218,15 +218,26 @@ async function handleFallback(
     res.end(JSON.stringify({ error: { code: 'bad_host', message: 'Approval page accepts loopback Host only.' } }))
     return
   }
-  if (req.method === 'GET' && url.searchParams.get('n') === nonce) {
+  if (req.method === 'GET' && url.pathname === '/' && url.searchParams.get('n') === nonce) {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
     res.end(renderFallbackHtml(hold, nonce, opts.expiresAt))
+    return
+  }
+  if (req.method === 'GET' && url.pathname === '/decide') {
+    res.writeHead(405, { 'content-type': 'application/json', allow: 'POST' })
+    res.end(JSON.stringify({ error: { code: 'method_not_allowed', message: 'Approval decisions require POST.' } }))
     return
   }
   if (req.method === 'POST' && url.pathname === '/decide') {
     if (!originOk(req)) {
       res.writeHead(403, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: { code: 'bad_origin', message: 'Approval request origin was rejected.' } }))
+      return
+    }
+    const contentType = typeof req.headers['content-type'] === 'string' ? req.headers['content-type'] : ''
+    if (!contentType.toLowerCase().startsWith('application/json')) {
+      res.writeHead(403, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { code: 'bad_content_type', message: 'Approval decisions require application/json.' } }))
       return
     }
     const headerToken = typeof req.headers['x-hardalion-approval-token'] === 'string' ? req.headers['x-hardalion-approval-token'] : ''

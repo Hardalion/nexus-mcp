@@ -1,6 +1,6 @@
 {
   "name": "@hardalion/nexus-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "type": "module",
   "description": "Hardalion Nexus MCP wrapper (@hardalion/nexus-mcp): wrap any stdio MCP server with Shadow Mode, Live Mode holds, signed receipts, and a Hardalion Nexus Desktop bridge.",
