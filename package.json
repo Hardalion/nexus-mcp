@@ -1,10 +1,25 @@
 {
   "name": "@hardalion/nexus-mcp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": false,
   "type": "module",
   "description": "Hardalion Nexus MCP wrapper (@hardalion/nexus-mcp): wrap any stdio MCP server with Shadow Mode, Live Mode holds, signed receipts, and a Hardalion Nexus Desktop bridge.",
   "license": "Apache-2.0",
+  "mcpName": "io.github.Hardalion/nexus-mcp",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ai-security",
+    "agent-security",
+    "prompt-injection",
+    "mcp-security",
+    "cursor",
+    "claude-desktop",
+    "claude-code",
+    "stdio",
+    "firewall",
+    "ed25519"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/Hardalion/nexus-mcp.git"
