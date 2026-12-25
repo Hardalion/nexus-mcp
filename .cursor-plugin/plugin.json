@@ -1,0 +1,7 @@
+{
+  "name": "hardalion-nexus-mcp",
+  "description": "Stdio wrapper for any MCP server. Shadow Mode records what each tools/call would do, Live Mode holds high-risk writes for a person's approval, and every decision gets a local receipt signed with Ed25519.",
+  "homepage": "https://github.com/Hardalion/nexus-mcp",
+  "license": "Apache-2.0",
+  "keywords": ["mcp", "security", "shadow-mode", "human-approval", "audit"]
+}

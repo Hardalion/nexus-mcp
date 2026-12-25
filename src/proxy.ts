@@ -2,6 +2,7 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type { Readable, Writable } from 'node:stream'
 import { loadOrCreateBridgeToken, observeDesktop, requestApproval, type ApprovalBridgeOptions, type HoldDecision } from './approval-bridge.js'
 import { AuditLog, type AuditDecision, type SignedMcpReceipt } from './audit.js'
+import { canonicalJson } from './canonical.js'
 import { encodeMessage, MessageFramer, type FrameKind } from './framing.js'
 import { holdTtlMs, HOLD_EXPIRED_CODE, POLICY_DENIED_CODE, requestKey, type PendingHold } from './hold.js'
 import { evaluateToolCall, type NexusMode, type NexusPolicy } from './policy.js'
@@ -304,14 +305,21 @@ export function startStdioProxy(opts: StdioProxyOptions): StdioProxyHandle {
       return
     }
 
-    const nextArgs = decision.arguments ?? args
-    const receipt = opts.audit.append('APPROVED', { ...payloadBase, arguments: nextArgs })
-    void observeDesktop({ ...payloadBase, arguments: nextArgs, decision: 'APPROVED', receiptId: receipt.receiptId }, opts.approval)
+    // Live Mode approvals bind to the exact held call. Replacement arguments
+    // in an approve response are rejected fail-closed and never forwarded.
+    if (!approvalArgumentsMatchHeld(args, decision.arguments)) {
+      const receipt = opts.audit.append('REJECTED', {
+        ...payloadBase,
+        reason: 'approval arguments do not match held call',
+      })
+      writeDenied(stdout, json.id, kind, evaluation.ruleId, receipt)
+      return
+    }
+
+    const receipt = opts.audit.append('APPROVED', payloadBase)
+    void observeDesktop({ ...payloadBase, decision: 'APPROVED', receiptId: receipt.receiptId }, opts.approval)
     inflight.set(key, { id: json.id, kind })
-    child.stdin.write(encodeMessage({
-      ...inspected,
-      params: { ...params, name: toolName, arguments: nextArgs },
-    }, kind))
+    child.stdin.write(encodeMessage(inspected, kind))
   }
 
   return {
@@ -357,6 +365,19 @@ function writeOverhead(stderr: Writable, started: bigint): void {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+/** Approve responses may omit arguments. Any supplied arguments must match the held call canonically. */
+function approvalArgumentsMatchHeld(
+  held: Record<string, unknown>,
+  provided: Record<string, unknown> | undefined,
+): boolean {
+  if (provided === undefined) return true
+  try {
+    return canonicalJson(held) === canonicalJson(provided)
+  } catch {
+    return false
+  }
 }
 
 export type { AuditDecision }
