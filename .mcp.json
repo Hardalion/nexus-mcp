@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "hardalion-nexus-mcp": {
+      "command": "npx",
+      "args": ["-y", "@hardalion/nexus-mcp", "--mode", "shadow", "--", "npx", "-y", "@bytebase/dbhub", "--transport", "stdio", "--dsn", "postgres://user:password@localhost:5432/dbname"]
+    }
+  }
+}

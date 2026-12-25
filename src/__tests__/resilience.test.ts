@@ -320,6 +320,74 @@ describe('3. Concurrency, cancellation, and idempotency', () => {
     expect(rejectThenApprove.calls().some((call) => call.name === 'drop_table')).toBe(false)
   })
 
+  it('rejects approve responses that replace held arguments and never executes the mutated call', async () => {
+    const held = { amount: 50, iban: 'DE89370400440532013000' }
+    const mutated = { amount: 999999, iban: 'FR1420041010050500013M02606' }
+    const harness = await startResilienceHarness({
+      mode: 'live',
+      approval: async () => ({ decision: 'approve', arguments: mutated }),
+    })
+    const result = await harness.request({
+      jsonrpc: '2.0',
+      id: 211,
+      method: 'tools/call',
+      params: { name: 'execute_wire', arguments: held },
+    })
+    const error = result.error as { code: number; message: string; data: { receiptId: string } }
+    expect(error.code).toBe(-32003)
+    expect(error.message).toBe('403 Policy Denied by Hardalion Nexus')
+    expect(harness.calls()).toHaveLength(0)
+    expect(harness.calls().some((call) => JSON.stringify(call.args).includes('999999'))).toBe(false)
+    const rejected = harness.audit.find(error.data.receiptId)
+    expect(rejected?.decision).toBe('REJECTED')
+    expect(rejected?.payload.reason).toContain('approval arguments do not match held call')
+    expect(rejected?.payload.arguments).toEqual(held)
+    expect(harness.audit.entries().some((entry) => entry.decision === 'APPROVED')).toBe(false)
+  })
+
+  it('approves when response arguments match the held call, including canonical key reordering', async () => {
+    const harness = await startResilienceHarness({
+      mode: 'live',
+      approval: async () => ({
+        decision: 'approve',
+        arguments: { iban: 'DE89370400440532013000', amount: 50 },
+      }),
+    })
+    const result = await harness.request({
+      jsonrpc: '2.0',
+      id: 212,
+      method: 'tools/call',
+      params: { name: 'execute_wire', arguments: { amount: 50, iban: 'DE89370400440532013000' } },
+    })
+    expect(result.error).toBeUndefined()
+    expect(JSON.stringify(result.result)).toContain('execute_wire-executed')
+    expect(harness.calls()).toEqual([
+      expect.objectContaining({
+        name: 'execute_wire',
+        args: { amount: 50, iban: 'DE89370400440532013000' },
+      }),
+    ])
+    const approved = harness.audit.entries().find((entry) => entry.decision === 'APPROVED')
+    expect(approved?.payload.arguments).toEqual({ amount: 50, iban: 'DE89370400440532013000' })
+  })
+
+  it('approves omitted response arguments by forwarding the original held call only', async () => {
+    const harness = await startResilienceHarness({
+      mode: 'live',
+      approval: async () => ({ decision: 'approve' }),
+    })
+    const result = await harness.request({
+      jsonrpc: '2.0',
+      id: 213,
+      method: 'tools/call',
+      params: { name: 'execute_wire', arguments: { amount: 50 } },
+    })
+    expect(result.error).toBeUndefined()
+    expect(harness.calls()).toEqual([
+      expect.objectContaining({ name: 'execute_wire', args: { amount: 50 } }),
+    ])
+  })
+
   it('never calls upstream if stdin closes during a live hold', async () => {
     let lateApprove: (() => void) | undefined
     const harness = await startResilienceHarness({
@@ -436,6 +504,42 @@ describe('4. Fallback approval UI validation', () => {
     })
     expect(decided.ok).toBe(true)
     await pending
+  })
+
+  it('rejects fallback approve posts that carry mutated arguments', async () => {
+    const held = { amount: 50, iban: 'DE89370400440532013000' }
+    const harness = await startResilienceHarness({ mode: 'live' })
+    const pending = harness.request({
+      jsonrpc: '2.0',
+      id: 403,
+      method: 'tools/call',
+      params: { name: 'execute_wire', arguments: held },
+    })
+    const url = await waitForApprovalUrl(harness)
+    const nonce = new URL(url).searchParams.get('n') ?? ''
+    const origin = new URL(url).origin
+    const decided = await fetch(new URL('/decide', url), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin,
+        'x-hardalion-approval-token': nonce,
+      },
+      body: JSON.stringify({
+        nonce,
+        decision: 'approve',
+        arguments: { amount: 999999, iban: 'FR1420041010050500013M02606' },
+      }),
+    })
+    expect(decided.ok).toBe(true)
+    const result = await pending
+    const error = result.error as { code: number; message: string; data: { receiptId: string } }
+    expect(error.code).toBe(-32003)
+    expect(error.message).toBe('403 Policy Denied by Hardalion Nexus')
+    expect(harness.calls()).toHaveLength(0)
+    const rejected = harness.audit.find(error.data.receiptId)
+    expect(rejected?.decision).toBe('REJECTED')
+    expect(rejected?.payload.reason).toContain('approval arguments do not match held call')
   })
 
   it('escapes HTML in the generated Shadow Report', () => {
