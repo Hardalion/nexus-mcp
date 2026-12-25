@@ -58,3 +58,9 @@ This package remains a local stdio policy wrapper. It does not mint server-side 
 The desktop bridge on `127.0.0.1:4848` requires the shared bearer token, a loopback `Host`, `application/json` on writes, and a loopback `Origin` when an Origin header is present. Node clients may omit Origin.
 
 Runtime dependencies: Node 22 built-ins only.
+
+## Glama
+
+[![Hardalion/nexus-mcp MCP server](https://glama.ai/mcp/servers/Hardalion/nexus-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Hardalion/nexus-mcp)
+
+The [Glama listing](https://glama.ai/mcp/servers/Hardalion/nexus-mcp) lets you browse the server tools, check its quality score, and test the server online with MCP Inspector.
